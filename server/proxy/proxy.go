@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,11 +24,13 @@ import (
 	"reflect"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	libio "github.com/fatedier/golib/io"
 	"golang.org/x/time/rate"
 
+	"github.com/fatedier/frp/package/patch_io"
 	"github.com/fatedier/frp/pkg/config/types"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/msg"
@@ -91,6 +94,12 @@ type BaseProxy struct {
 	serverCfg      *v1.ServerConfig
 	encryptionKey  []byte
 	limiter        *rate.Limiter
+
+	rLimiter    *rate.Limiter       // GOSTC PATCH: TCP connection rate / HTTP request rate
+	maxConn     int64               // GOSTC PATCH: max connections (TCP only)
+	currentConn *atomic.Int64       // GOSTC PATCH: current connections (TCP only)
+	ipSet       map[string]struct{} // GOSTC PATCH: IP whitelist
+
 	userInfo       plugin.UserInfo
 	loginMsg       *msg.Login
 	configurer     v1.ProxyConfigurer
@@ -278,6 +287,30 @@ func (pxy *BaseProxy) handleUserTCPConnection(userConn net.Conn) {
 		ProxyType:  cfg.Type,
 		RemoteAddr: userConn.RemoteAddr().String(),
 	}
+
+	// GOSTC PATCH: connection rate limit.
+	if pxy.rLimiter != nil {
+		if !pxy.rLimiter.Allow() {
+			xl.Warnf("the user conn [%s] was rejected, err: limit connection rate", content.RemoteAddr)
+			return
+		}
+	}
+
+	// GOSTC PATCH: max connection limit.
+	if pxy.maxConn != 0 && pxy.currentConn.Load() >= pxy.maxConn {
+		xl.Warnf("the user conn [%s] was rejected, err: maximum connection limit", content.RemoteAddr)
+		return
+	}
+
+	// GOSTC PATCH: IP whitelist.
+	if len(pxy.ipSet) > 0 {
+		host, _, _ := net.SplitHostPort(content.RemoteAddr)
+		if _, ok := pxy.ipSet[host]; !ok {
+			xl.Warnf("the user conn [%s] was rejected, err: not on the ip white list", content.RemoteAddr)
+			return
+		}
+	}
+
 	_, err := rc.PluginManager.NewUserConn(content)
 	if err != nil {
 		xl.Warnf("the user conn [%s] was rejected, err:%v", content.RemoteAddr, err)
@@ -290,6 +323,10 @@ func (pxy *BaseProxy) handleUserTCPConnection(userConn net.Conn) {
 		return
 	}
 	defer workConn.Close()
+
+	// GOSTC PATCH: track active connections.
+	pxy.currentConn.Add(1)
+	defer pxy.currentConn.Add(-1)
 
 	var local io.ReadWriteCloser = workConn
 	xl.Tracef("handler user tcp connection, use_encryption: %t, use_compression: %t",
@@ -339,7 +376,13 @@ func (pxy *BaseProxy) joinUserConnection(local io.ReadWriteCloser, userConn net.
 			return joinSUDPMessageBridge(local, userConn, pxy.wireProtocol, pxy.udpPacketCodec, visitorWireProtocol, visitorUDPPacketCodec, xl)
 		}
 	}
-	return libio.Join(local, userConn)
+	// GOSTC PATCH: report traffic incrementally (every 5s) for long-lived connections.
+	_, _, _ = patch_io.Join(local, userConn, func(i int64) {
+		metrics.Server.AddTrafficIn(pxy.GetName(), proxyType, i)
+	}, func(i int64) {
+		metrics.Server.AddTrafficOut(pxy.GetName(), proxyType, i)
+	})
+	return 0, 0, nil
 }
 
 type wireProtocolGetter interface {
@@ -537,6 +580,28 @@ func NewProxy(ctx context.Context, options *Options) (pxy Proxy, err error) {
 		limiter = limit.NewBandwidthLimiter(limitBytes)
 	}
 
+	// GOSTC PATCH: request/connection rate limit from metadata.
+	var rLimiter *rate.Limiter
+	rl, ok := configurer.GetBaseConfig().Metadatas["rLimiter"]
+	if ok {
+		rLimiterValue, _ := strconv.Atoi(rl)
+		if rLimiterValue > 0 {
+			rLimiter = rate.NewLimiter(rate.Limit(rLimiterValue), rLimiterValue)
+		}
+	}
+
+	// GOSTC PATCH: max connections from metadata.
+	maxConn, _ := strconv.ParseInt(configurer.GetBaseConfig().Metadatas["maxConn"], 10, 64)
+
+	// GOSTC PATCH: IP whitelist from metadata.
+	var ips []string
+	ipsString := configurer.GetBaseConfig().Metadatas["ipSet"]
+	_ = json.Unmarshal([]byte(ipsString), &ips)
+	var ipSet = make(map[string]struct{})
+	for _, ip := range ips {
+		ipSet[ip] = struct{}{}
+	}
+
 	basePxy := BaseProxy{
 		name:           configurer.GetBaseConfig().Name,
 		rc:             options.ResourceController,
@@ -546,6 +611,10 @@ func NewProxy(ctx context.Context, options *Options) (pxy Proxy, err error) {
 		serverCfg:      options.ServerCfg,
 		encryptionKey:  options.EncryptionKey,
 		limiter:        limiter,
+		rLimiter:       rLimiter,
+		maxConn:        maxConn,
+		currentConn:    &atomic.Int64{},
+		ipSet:          ipSet,
 		xl:             xl,
 		ctx:            xlog.NewContext(ctx, xl),
 		userInfo:       options.UserInfo,

@@ -1,0 +1,3 @@
+# GOSTC: keep prebuilt dashboard assets byte-exact (no EOL conversion)
+web/frps/dist/** -text
+web/frpc/dist/** -text

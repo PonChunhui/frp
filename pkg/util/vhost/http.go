@@ -288,6 +288,19 @@ func (rp *HTTPReverseProxy) injectRequestInfoToCtx(req *http.Request) *http.Requ
 func (rp *HTTPReverseProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	newreq := rp.injectRequestInfoToCtx(req)
 	rc := newreq.Context().Value(RouteConfigKey).(*RouteConfig)
+	// GOSTC PATCH: return 404 when no route is found.
+	if rc == nil {
+		rw.WriteHeader(http.StatusNotFound)
+		_, _ = rw.Write(getNotFoundPageContent())
+		return
+	}
+	// GOSTC PATCH: HTTP QOS request rate limit.
+	if rc.RLimiter != nil {
+		if !rc.RLimiter.Allow() {
+			http.Error(rw, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
+			return
+		}
+	}
 	if !checkRouteAuthByRequest(req, rc) {
 		if req.URL.Host != "" {
 			rw.Header().Set("Proxy-Authenticate", `Basic realm="Restricted"`)
