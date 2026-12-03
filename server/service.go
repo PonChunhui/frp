@@ -148,6 +148,16 @@ type Service struct {
 	closeOnce   sync.Once
 }
 
+// GOSTC PATCH: expose plugin manager for the embedded frps package layer.
+func (svr *Service) GetPluginManager() *plugin.Manager {
+	return svr.pluginManager
+}
+
+// GOSTC PATCH: replace plugin manager content (used by frps.RefreshPlugins).
+func (svr *Service) SetPluginManger(pm *plugin.Manager) {
+	*svr.pluginManager = *pm
+}
+
 func NewService(cfg *v1.ServerConfig) (*Service, error) {
 	tlsConfig, err := transport.NewServerTLSConfig(
 		cfg.Transport.TLS.CertFile,

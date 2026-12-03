@@ -19,9 +19,11 @@ import (
 	"net"
 	"reflect"
 	"strings"
+	"time"
 
 	libio "github.com/fatedier/golib/io"
 
+	"github.com/fatedier/frp/package/patch_conn"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
 	"github.com/fatedier/frp/pkg/util/limit"
 	netpkg "github.com/fatedier/frp/pkg/util/net"
@@ -61,6 +63,7 @@ func (pxy *HTTPProxy) Run() (remoteAddr string, err error) {
 		ResponseHeaders: pxy.cfg.ResponseHeaders.Set,
 		Username:        pxy.cfg.HTTPUser,
 		Password:        pxy.cfg.HTTPPassword,
+		RLimiter:        pxy.rLimiter, // GOSTC PATCH: HTTP request rate limit
 		CreateConnFn:    pxy.GetRealConn,
 	}
 
@@ -143,7 +146,12 @@ func (pxy *HTTPProxy) GetRealConn(remoteAddr string) (workConn net.Conn, err err
 	}
 
 	workConn = netpkg.WrapReadWriteCloserToConn(rwc, tmpConn)
-	workConn = netpkg.WrapStatsConn(workConn, pxy.updateStatsAfterClosedConn)
+	// GOSTC PATCH: report HTTP proxy traffic incrementally for long-lived connections.
+	workConn = patch_conn.WrapStatsConn(workConn, pxy.updateStatsAfterClosedConn, func() {
+		name := pxy.GetName()
+		proxyType := pxy.GetConfigurer().GetBaseConfig().Type
+		metrics.Server.CloseConnection(name, proxyType)
+	}, time.Second*5)
 	metrics.Server.OpenConnection(pxy.GetName(), pxy.GetConfigurer().GetBaseConfig().Type)
 	return
 }

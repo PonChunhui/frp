@@ -20,6 +20,9 @@ vendor/
 lastversion/
 .cache/
 dist/
+# GOSTC: commit prebuilt dashboards so the module builds as a library without -tags noweb
+!web/frps/dist/
+!web/frpc/dist/
 .idea/
 .vscode/
 .autogen_ssh_key
