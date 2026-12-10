@@ -147,21 +147,22 @@ func (pxy *HTTPProxy) GetRealConn(remoteAddr string) (workConn net.Conn, err err
 
 	workConn = netpkg.WrapReadWriteCloserToConn(rwc, tmpConn)
 	// GOSTC PATCH: report HTTP proxy traffic incrementally for long-lived connections.
-	workConn = patch_conn.WrapStatsConn(workConn, pxy.updateStatsAfterClosedConn, func() {
+	// 周期回调只上报流量增量；CloseConnection 仅在连接关闭时由 closeFunc 调用一次。
+	// 若周期回调复用含 CloseConnection 的统计函数，连接打开期间每 5s 会误减计数，
+	// 关闭时 flush(true)+closeFunc 又会双重递减，导致节点 connectionCount 负漂移
+	// （上报端 max(count,0) 钳制后，面板"实时连接"恒为 0）。
+	workConn = patch_conn.WrapStatsConn(workConn, func(deltaRead, deltaWrite int64) {
+		name := pxy.GetName()
+		proxyType := pxy.GetConfigurer().GetBaseConfig().Type
+		metrics.Server.AddTrafficIn(name, proxyType, deltaWrite)
+		metrics.Server.AddTrafficOut(name, proxyType, deltaRead)
+	}, func() {
 		name := pxy.GetName()
 		proxyType := pxy.GetConfigurer().GetBaseConfig().Type
 		metrics.Server.CloseConnection(name, proxyType)
 	}, time.Second*5)
 	metrics.Server.OpenConnection(pxy.GetName(), pxy.GetConfigurer().GetBaseConfig().Type)
 	return
-}
-
-func (pxy *HTTPProxy) updateStatsAfterClosedConn(totalRead, totalWrite int64) {
-	name := pxy.GetName()
-	proxyType := pxy.GetConfigurer().GetBaseConfig().Type
-	metrics.Server.CloseConnection(name, proxyType)
-	metrics.Server.AddTrafficIn(name, proxyType, totalWrite)
-	metrics.Server.AddTrafficOut(name, proxyType, totalRead)
 }
 
 func (pxy *HTTPProxy) Close() {
