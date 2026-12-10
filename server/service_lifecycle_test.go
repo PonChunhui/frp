@@ -114,6 +114,64 @@ func TestNewServiceDoesNotLeakWebServerOnBindFailure(t *testing.T) {
 	assertLifecyclePorts(t, []string{net.JoinHostPort(cfg.WebServer.Addr, fmt.Sprint(cfg.WebServer.Port))}, true)
 }
 
+// TestNewServiceReleasesTCPListenerOnQUICBindFailure reproduces the production
+// zombie-port bug: when the main TCP listener binds but a later QUIC (UDP)
+// listener fails, NewService must release the already-bound TCP port. Otherwise
+// the leaked listener blocks every subsequent config-push restart with
+// "address already in use", taking the node's vhost offline (502).
+func TestNewServiceReleasesTCPListenerOnQUICBindFailure(t *testing.T) {
+	udpConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer udpConn.Close()
+	quicPort := udpConn.LocalAddr().(*net.UDPAddr).Port
+
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	bindPort := tcpLn.Addr().(*net.TCPAddr).Port
+	require.NoError(t, tcpLn.Close())
+
+	cfg := &v1.ServerConfig{
+		BindAddr: "127.0.0.1", ProxyBindAddr: "127.0.0.1",
+		BindPort: bindPort, QUICBindPort: quicPort,
+	}
+	require.NoError(t, cfg.Complete())
+	svr, err := NewService(cfg)
+	if svr != nil {
+		defer svr.Close()
+	}
+	require.Nil(t, svr)
+	require.ErrorContains(t, err, "listen on quic udp address")
+	assertLifecyclePorts(t, []string{net.JoinHostPort("127.0.0.1", fmt.Sprint(bindPort))}, true)
+}
+
+// TestNewServiceReleasesTCPListenerOnVhostHTTPBindFailure is the TCP-vhost
+// variant: main TCP binds, then the vhost HTTP listener fails to bind; the main
+// TCP port must still be released.
+func TestNewServiceReleasesTCPListenerOnVhostHTTPBindFailure(t *testing.T) {
+	httpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer httpLn.Close()
+	vhostPort := httpLn.Addr().(*net.TCPAddr).Port
+
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	bindPort := tcpLn.Addr().(*net.TCPAddr).Port
+	require.NoError(t, tcpLn.Close())
+
+	cfg := &v1.ServerConfig{
+		BindAddr: "127.0.0.1", ProxyBindAddr: "127.0.0.1",
+		BindPort: bindPort, VhostHTTPPort: vhostPort,
+	}
+	require.NoError(t, cfg.Complete())
+	svr, err := NewService(cfg)
+	if svr != nil {
+		defer svr.Close()
+	}
+	require.Nil(t, svr)
+	require.ErrorContains(t, err, "create vhost http listener error")
+	assertLifecyclePorts(t, []string{net.JoinHostPort("127.0.0.1", fmt.Sprint(bindPort))}, true)
+}
+
 func countPortManagerWorkers(t *testing.T) int {
 	t.Helper()
 	var profile bytes.Buffer

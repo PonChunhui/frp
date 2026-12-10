@@ -197,6 +197,8 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 
 		svr.rc.TCPMuxHTTPConnectMuxer, err = tcpmux.NewHTTPConnectTCPMuxer(l, cfg.TCPMuxPassthrough, vhostReadWriteTimeout)
 		if err != nil {
+			_ = l.Close()
+			_ = svr.Close()
 			return nil, fmt.Errorf("create vhost tcpMuxer error, %v", err)
 		}
 		log.Infof("tcpmux httpconnect multiplexer listen on %s, passthrough: %v", address, cfg.TCPMuxPassthrough)
@@ -235,6 +237,9 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 	address := net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.BindPort))
 	ln, err := net.Listen("tcp", address)
 	if err != nil {
+		// Roll back any listener already created (e.g. tcpmux) so a failed
+		// construction never leaks a bound port that blocks later restarts.
+		_ = svr.Close()
 		return nil, fmt.Errorf("create server listener error, %v", err)
 	}
 
@@ -253,6 +258,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 		address := net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.KCPBindPort))
 		svr.kcpListener, err = netpkg.ListenKcp(address)
 		if err != nil {
+			_ = svr.Close()
 			return nil, fmt.Errorf("listen on kcp udp address %s error: %v", address, err)
 		}
 		log.Infof("frps kcp listen on udp %s", address)
@@ -268,6 +274,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 			KeepAlivePeriod:    time.Duration(cfg.Transport.QUIC.KeepalivePeriod) * time.Second,
 		})
 		if err != nil {
+			_ = svr.Close()
 			return nil, fmt.Errorf("listen on quic udp address %s error: %v", address, err)
 		}
 		log.Infof("frps quic listen on %s", address)
@@ -276,6 +283,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 	if cfg.SSHTunnelGateway.BindPort > 0 {
 		sshGateway, err := ssh.NewGateway(cfg.SSHTunnelGateway, cfg.BindAddr, svr.sshTunnelListener)
 		if err != nil {
+			_ = svr.Close()
 			return nil, fmt.Errorf("create ssh gateway error: %v", err)
 		}
 		svr.sshTunnelGateway = sshGateway
@@ -312,6 +320,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 		} else {
 			l, err = net.Listen("tcp", address)
 			if err != nil {
+				_ = svr.Close()
 				return nil, fmt.Errorf("create vhost http listener error, %v", err)
 			}
 		}
@@ -332,6 +341,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 			address := net.JoinHostPort(cfg.ProxyBindAddr, strconv.Itoa(cfg.VhostHTTPSPort))
 			l, err = net.Listen("tcp", address)
 			if err != nil {
+				_ = svr.Close()
 				return nil, fmt.Errorf("create server listener error, %v", err)
 			}
 			log.Infof("https service listen on %s", address)
@@ -339,6 +349,8 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 
 		svr.rc.VhostHTTPSMuxer, err = vhost.NewHTTPSMuxer(l, vhostReadWriteTimeout)
 		if err != nil {
+			_ = l.Close()
+			_ = svr.Close()
 			return nil, fmt.Errorf("create vhost httpsMuxer error, %v", err)
 		}
 
@@ -355,6 +367,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 	// Create nat hole controller.
 	nc, err := nathole.NewController(time.Duration(cfg.NatHoleAnalysisDataReserveHours) * time.Hour)
 	if err != nil {
+		_ = svr.Close()
 		return nil, fmt.Errorf("create nat hole controller error, %v", err)
 	}
 	svr.rc.NatHoleController = nc
@@ -527,7 +540,9 @@ func (svr *Service) closeResources() {
 		svr.sshTunnelGateway.Close()
 	}
 	svr.rc.Close()
-	svr.muxer.Close()
+	if svr.muxer != nil {
+		svr.muxer.Close()
+	}
 	svr.ctlManager.Close()
 }
 
